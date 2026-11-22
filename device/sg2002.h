@@ -1517,7 +1517,19 @@ static constexpr auto TOP_DMA_INTERRUPT_CPU1_SHIFT = 10U;
 /// @brief Least-significant bit position of the CPU2 DMA routing field.
 static constexpr auto TOP_DMA_INTERRUPT_CPU2_SHIFT = 20U;
 /// @brief Bit mask for TOP per-CPU DMA interrupt-routing field.
-static constexpr auto TOP_DMA_INTERRUPT_FIELD_MASK = 0x1FFU;
+/// @brief Mask of one CPU's field: 10 bits, of which the low eight are channels.
+///
+/// 上游 `drivers/dma/cv1800b-dmamux.c`（Sophgo CV1800/SG2000 的 DMAMUX 驱动）给出真实位域：
+///   DMAMUX_INT_BIT_PER_CPU = 10
+///   DMAMUX_INT_BIT(chid, cpuid) = BIT(cpuid * 10 + chid)      // 低 8 位：每通道一位
+///   DMAMUX_INTEN_BIT(cpuid)     = DMAMUX_INT_BIT(8, cpuid)    // 第 8 位：该 CPU 的中断使能
+/// 也就是**通道位只是"选谁"，第 8 位才是"往这个 CPU 发中断"的总开关**。
+/// Upstream `drivers/dma/cv1800b-dmamux.c` documents the real field: 10 bits per CPU, the low
+/// eight being one bit per channel and bit 8 the per-CPU interrupt enable.  The channel bits only
+/// select the destination; bit 8 is what actually lets the interrupt reach that CPU.
+static constexpr auto TOP_DMA_INTERRUPT_FIELD_MASK = 0x3FFU;
+/// @brief Per-CPU interrupt-enable bit inside that field (bit 8).
+static constexpr auto TOP_DMA_INTERRUPT_ENABLE_BIT = 1U << 8U;
 
 /**
  * @brief TOP register block.
@@ -2684,7 +2696,17 @@ static constexpr auto DMA_CHEN_OFFSET = 0x018U;
  * the same register.
  * @see SG2002, TRM, Table 11.5, channel-enable register.
  */
-static constexpr auto DMA_CHABORT_OFFSET = 0x01CU;
+// CHABORT 在 0x028，不是 0x01C。0x01C 是 **CHEN 的高半字**（8 通道映射下 suspend 位域在
+// CHEN[16:23]、写使能在 CHEN[24:31]）。参考实现：Linux `dw-axi-dmac` 的
+// `DMAC_CHEN_H 0x01C` 与 `DMAC_CHABORTREG 0x028`。此前把 abort 写到 0x01C，内容又是
+// `ch | ch<<8`（这正好是"使能通道"的位模式），所以**每一次 abort 实际都是在重新使能通道**，
+// 从来没有中止过任何通道。
+// CHABORT lives at 0x028, not 0x01C.  0x01C is the **high half of CHEN** (on the 8-channel
+// register map, suspend sits in CHEN[16:23] with write-enables in CHEN[24:31]).  Reference:
+// Linux `dw-axi-dmac` defines `DMAC_CHEN_H 0x01C` and `DMAC_CHABORTREG 0x028`.  Writing abort
+// requests to 0x01C with the payload `ch | ch<<8` -- which is exactly the enable bit pattern --
+// means every "abort" actually re-enabled the channel and nothing was ever aborted.
+static constexpr auto DMA_CHABORT_OFFSET = 0x028U;
 /// @brief Byte offset of DMA channel register block.
 static constexpr auto DMA_CHANNEL_OFFSET = 0x100U;
 /// @brief Byte stride of DMA channel register block.
@@ -2752,6 +2774,12 @@ static constexpr auto DMA_INT_BLOCK_DONE_BIT = (1UL << 0);
 static constexpr auto DMA_INT_TRANSFER_DONE_BIT = (1UL << 1);
 /// @brief Bit mask for DMA error-interrupt fields.
 static constexpr auto DMA_INT_ERROR_MASK = 0xF8FF'7FE0UL;
+/// @brief Least-significant bit position of the source burst-length (MSIZE) field.
+static constexpr auto DMA_CTL_SRC_MSIZE_SHIFT = 14U;
+/// @brief Least-significant bit position of the destination burst-length (MSIZE) field.
+static constexpr auto DMA_CTL_DST_MSIZE_SHIFT = 18U;
+/// @brief Burst length encoding for 4 beats (field value, not beat count).
+static constexpr auto DMA_CTL_MSIZE_4_BEATS = 1U;
 /// @brief Bit mask for DMA defined interrupt fields.
 static constexpr auto DMA_INT_ALL_MASK =
     (DMA_INT_BLOCK_DONE_BIT | DMA_INT_TRANSFER_DONE_BIT | DMA_INT_ERROR_MASK);
@@ -2768,11 +2796,16 @@ typedef struct
     volatile uint32_t RESERVED_014;    /*!< Reserved, Address offset: 0x014 */
     volatile uint32_t CHEN;            /*!< DMA channel-enable register
                                                       low word, Address offset: 0x018 */
-    volatile uint32_t CHABORT;         /*!< DMAC_CHENREG high word
-                                                      containing abort requests and
-                                                      write enables, Address offset: 0x01C */
-    volatile uint32_t RESERVED_020[(DMA_CHANNEL_OFFSET - 0x020U) / 4U]; /*!< padding for an
-                                                               unexposed area, Address offset: 0x020 */
+    volatile uint32_t CHEN_H;          /*!< channel-enable high word (channels 32-63);
+                                                      on the 8-channel map it carries the
+                                                      suspend field and its write enables,
+                                                      Address offset: 0x01C */
+    volatile uint32_t CHSUSP;          /*!< channel-suspend register,
+                                                      Address offset: 0x020 */
+    volatile uint32_t RESERVED_024;    /*!< Reserved, Address offset: 0x024 */
+    volatile uint32_t CHABORT;         /*!< channel-abort register, Address offset: 0x028 */
+    volatile uint32_t RESERVED_02C[(DMA_CHANNEL_OFFSET - 0x02CU) / 4U]; /*!< padding for an
+                                                               unexposed area, Address offset: 0x02C */
 } DMA_GLOBAL_Type;
 
 static_assert(offsetof(DMA_GLOBAL_Type, CFG) == DMA_CFG_OFFSET);
@@ -5246,6 +5279,24 @@ static constexpr auto IOBLK_XDS1_BIT = 15U;
 static constexpr auto IOBLK_XDS2_BIT = 16U;
 
 /// @brief C906L PLIC interrupt-source ID for SDMA.
+// **警告：下面这组编号与本板的中断控制器的实际编号并不一致。**
+// 上游 `arch/riscv/boot/dts/sophgo/cv180x.dtsi` 用 `SOC_PERIPHERAL_IRQ(n) = n + 16`，
+// 给出的是权威值：DMAC = 29（`SOC_PERIPHERAL_IRQ(13)`）、GPIO0 端口 A..GPIO4 = 60..70
+// （44..54+16）、SPI0..SPI3 = 54..57（38..41+16）、I2C0..I2C4 = 49..53、UART0/UART1 = 44/45、
+// SD0/SD1 = 36/38、USB = 30。而本头文件写的是 SDMA=25、GPIO0=41、MBOX_C906_2ND=61。
+// 实测证据：本核 PLIC 的 pending 位上出现过 17/18，正好是上游的 RTC alarm/longpress，
+// 说明这颗 PLIC 用的是上游编号。另有一处可自证的冲突：本头文件说 TIMER5=56 且实测可用，
+// 而上游说 SPI2=56——两个编号体系在这里对不上，所以这组宏在改动前**必须逐条核实**。
+//
+// **Warning: this table does not match the interrupt numbers of this board.**
+// Upstream `arch/riscv/boot/dts/sophgo/cv180x.dtsi` uses `SOC_PERIPHERAL_IRQ(n) = n + 16` and
+// gives the authoritative values: DMAC = 29, GPIO0 port A..GPIO4 = 60..70, SPI0..SPI3 = 54..57,
+// I2C0..I2C4 = 49..53, UART0/UART1 = 44/45, SD0/SD1 = 36/38, USB = 30.  This header says
+// SDMA=25, GPIO0=41, MBOX_C906_2ND=61.  Measured: this core's PLIC pending bits showed 17/18,
+// exactly upstream's RTC alarm/longpress, so this PLIC uses the upstream numbering.  There is also
+// a self-evident conflict -- this header says TIMER5=56 (measured to work) while upstream says
+// SPI2=56 -- so the two numbering schemes disagree here and every entry must be re-checked before
+// being relied on.
 static constexpr auto IRQ_SDMA = 25UL;
 /// @brief C906L PLIC interrupt-source ID for I2S0.
 static constexpr auto IRQ_I2S0 = 26UL;
@@ -5278,6 +5329,21 @@ static constexpr auto IRQ_WDT2 = 39UL;
 /// @brief C906L PLIC interrupt-source ID for KEYSCAN.
 static constexpr auto IRQ_KEYSCAN = 40UL;
 /// @brief C906L PLIC interrupt-source ID for GPIO0.
+// **实测修正：GPIO0 端口 A 的 PLIC 源是 60，不是 41。**
+// 依据：(1) 上游 `arch/riscv/boot/dts/sophgo/cv180x.dtsi` 用 `SOC_PERIPHERAL_IRQ(44)` = 60；
+// (2) 板上实验——把源 41 换成 60 并使能后，GPIO 的 data-ready 立刻产生 claim 并进入重入
+// （probe-hold 路径不 mask，才导致风暴），而 41 从来只有上电时那一次。这是"真中断"与
+// "一次性脉冲"的区别。
+// **Measured correction: GPIO0 port A's PLIC source is 60, not 41.**  Evidence: upstream
+// cv180x.dtsi uses SOC_PERIPHERAL_IRQ(44) = 60, and on the board, enabling source 60 while the
+// data-ready is active produces claims immediately (my probe-hold path does not mask, which is what
+// turned it into a storm) whereas 41 only ever showed the single boot-time claim.  That is the
+// difference between a live interrupt and a one-off pulse.
+// **实测：GPIO0 端口 A 的 PLIC 源是 41**（bit9 长期挂在 `pending_w1` 里 = 网关在等 completion；
+// 使能后按 1 kHz 交付，1:1）。厂商头文件的 41 是对的，上游 DT 的 60 不是这条线。
+// **Measured: GPIO0 port A's PLIC source is 41** (bit 9 sits pending in `pending_w1`, a gateway
+// waiting for its completion, and once enabled it delivers at 1 kHz with a 1:1 claim ratio).  The
+// vendor header's 41 is right; upstream's 60 is not this line.
 static constexpr auto IRQ_GPIO0 = 41UL;
 /// @brief C906L PLIC interrupt-source ID for GPIO1.
 static constexpr auto IRQ_GPIO1 = 42UL;

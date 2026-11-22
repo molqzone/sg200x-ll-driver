@@ -51,22 +51,12 @@
  *  会分配进行、脏在 D-cache 里不立即出核——中断就清不掉（实测症状：IRQ 55 以 ~1.2 MHz
  *  反复重入，`do_irq` 的 claim/handler/eoi 循环空转，固件被饿死，而 timer 的
  *  `INT_STATUS` 却读到 0）。写完立刻 clean 掉所在行，store 才落地。
- *  `0x030A0000` sits inside the SYSMAP-cacheable `[0, 0x8FFFF000)` range, so a plain
- *  store allocates a line and stays dirty in the D-cache instead of reaching the
- *  hardware -- the interrupt never clears (measured: IRQ 55 re-enters at ~1.2 MHz,
- *  `do_irq`'s claim/handler/eoi loop spins and starves the firmware, while the timer's
- *  `INT_STATUS` still reads 0).  Clean the line right after the write. */
+ *  The timer window is cacheable in the M-mode SYSMAP, so a plain store sits
+ *  dirty in the D-cache; clean the line after the store.  S-mode does not call
+ *  this helper (its start path below writes the uncached mapping directly). */
 static inline void sg200x_ll_tim_write32(uintptr_t addr, uint32_t value)
 {
     *(volatile uint32_t*)addr = value;
-    /* fence **在 clean 之前**：store 先提交进 cache line，cpa 才把含新值的行写回。
-     * 反过来（先 clean 再 fence）时 store 可能还停在 store buffer 里，cpa 清掉的
-     * 是“旧值”那一行，新值留在 cache 中直到驱逐——定时器因此永远收不到启动写。
-     * The fence belongs **before** the clean: the store must be committed into the
-     * cache line so `cpa` writes the line holding the new value.  The other order
-     * (clean then fence) lets the store sit in the store buffer, so `cpa` cleans the
-     * line that still holds the old value and the new one waits for eviction -- which
-     * is why the timer never saw its start write. */
     __asm__ __volatile__("fence iorw, iorw" ::: "memory");
     sg200x_ll_csr_dcache_clean_range(addr, sizeof(uint32_t));
     sg200x_ll_csr_fence_io();
@@ -75,16 +65,10 @@ static inline void sg200x_ll_tim_write32(uintptr_t addr, uint32_t value)
 /** @brief 读一个 timer 寄存器，先丢掉可能的旧行。
  *         Read one timer register, dropping any stale line first.
  *
- *  同一条可缓存区间：不 invalidate 就可能读到一条旧行（`INT_STATUS` 读到 0 而硬件里
- *  是 1，就是这么来的）。 invalidate 之后读才落到硬件。
- *  Same cacheable range: without invalidating first the read can be served a stale
- *  line -- that is exactly how `INT_STATUS` came back 0 while the hardware held 1. */
+ *  The timer window is cacheable in M-mode; drop the stale line before reading.
+ */
 static inline uint32_t sg200x_ll_tim_read32(uintptr_t addr)
 {
-    /* 读之前先把在途的访问排空，再丢行，再读：invalidate 若与在途 store 交错，
-     * 会丢掉刚写下去的值，或让读命中一条已经作废的行。
-     * Drain in-flight accesses, then drop the line, then read: an invalidate that
-     * interleaves with a pending store either loses that store or serves a stale line. */
     sg200x_ll_csr_fence_io();
     sg200x_ll_csr_dcache_invalidate_range(addr, sizeof(uint32_t));
     sg200x_ll_csr_fence_io();
@@ -103,8 +87,19 @@ static inline uint32_t sg200x_ll_tim_read32(uintptr_t addr)
 /** @brief 小核 tick 的 PLIC 中断号。PLIC IRQ of the little core's tick. */
 #define SG200X_LL_TIM_TICK_IRQ IRQ_TIMER5
 
-/** @brief 1 kHz tick 的计数值（25 MHz / 1000）。Count for a 1 kHz tick (25 MHz / 1000). */
-#define SG200X_LL_TIM_TICK_COUNT 25000U
+/** @brief timer5 的计数值：16 kHz（25 MHz / 16000 = 1562）。
+ *         Count for timer5: 16 kHz (25 MHz / 16000 = 1562).
+ *
+ *  为什么不是 1 kHz：M-mode 靠这条中断做**中断投递**（DMA 完成 + 陀螺 data-ready），
+ *  1 kHz 的观察周期意味着每个 DMA 块要等 ~1 ms，一次采样四个块就吃掉 4 ms。16 kHz 把
+ *  观察周期压到 62.5 µs；FreeRTOS 的 tick 在 shim 里按 16 分频推进，仍是 1 kHz。
+ *  硬件上小核只收得到 timer5 这一条定时器中断，所以只能在这里提速、在外面分频。
+ *  Why not 1 kHz: M-mode uses this interrupt for **interrupt delivery** (DMA completions and
+ *  the gyro data-ready); a 1 kHz observation period means every DMA block waits ~1 ms, and four
+ *  blocks per sample eat 4 ms.  16 kHz brings the period down to 62.5 us, while the FreeRTOS tick
+ *  is that divided by 16 in the shim and stays at 1 kHz.  This core only ever receives timer5's
+ *  interrupt, so speeding it up here and dividing outside is the only option. */
+#define SG200X_LL_TIM_TICK_COUNT 1562U
 
 static inline uintptr_t sg200x_ll_tim_base(uint32_t channel)
 {
@@ -136,10 +131,16 @@ static inline uintptr_t sg200x_ll_tim_base(uint32_t channel)
  *  user-defined), bit2 int_mask (0 = unmasked). */
 static inline void sg200x_ll_tim_start_periodic(uint32_t channel, uint32_t load_count)
 {
+    /* S-mode runs with the low 1 GiB mapped uncached, so these stores reach the
+     * timer directly; no CMO is allowed here.  M-mode uses the generic helpers
+     * above, which clean the cacheable SYSMAP line. */
     const uintptr_t base = sg200x_ll_tim_base(channel);
-    sg200x_ll_tim_write32(base + 0x08UL, 0U);         /* CONTROL: 先停 / stop first */
-    sg200x_ll_tim_write32(base + 0x00UL, load_count); /* LOAD_COUNT */
-    sg200x_ll_tim_write32(base + 0x08UL, 0x3U);       /* enable + user-defined */
+    __asm__ __volatile__("fence iorw, iorw" ::: "memory");
+    *(volatile uint32_t*)(base + 0x08UL) = 0U;         /* CONTROL: stop first */
+    *(volatile uint32_t*)(base + 0x00UL) = load_count; /* LOAD_COUNT */
+    *(volatile uint32_t*)(base + 0x08UL) = 0x3U;       /* enable + user-defined */
+    __asm__ __volatile__("fence iorw, iorw" ::: "memory");
+    sg200x_ll_csr_fence_io();
 }
 
 /** @brief 清一个通道的中断：按 TRM 12.4.2 **读** TimerNEOI。

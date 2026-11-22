@@ -388,7 +388,27 @@ static inline uint64_t sg200x_ll_dma_control_build(
     uintptr_t lli_address
 )
 {
+    // 源/目的 master 选 AXI1（SMS/DMS 都置位）——这是**实测能跑的写法**：
+    // `bsp-matrix` 那份跑在 1 kHz 的固件就是 `... | DMA_CTL_SMS_BIT | DMA_CTL_DMS_BIT`。
+    // 上一轮我照 Linux `dw-axi-dmac`（它在单 master 芯片上清这两位选 AXI0）改成 AXI0，
+    // 结果固件把大核拖死；那颗 DMAC 在这块 SoC 上显然要用 AXI1。教训：Linux 的参考实现
+    // 是**另一个软件配置**，不能直接搬，能跑的本地实现优先。
+    // Source/destination master = AXI1 (both SMS/DMS set): this is the **measured working**
+    // form -- `bsp-matrix`, the firmware that reads the IMU at 1 kHz on this board, writes
+    // exactly `... | DMA_CTL_SMS_BIT | DMA_CTL_DMS_BIT`.  Following Linux `dw-axi-dmac`
+    // (which clears both to select AXI0 on a single-master chip) wedged the big core, so on
+    // this SoC the DMAC clearly wants AXI1.  Lesson: Linux's reference is a *different
+    // software configuration*; a local implementation that demonstrably runs wins.
     uint64_t control = DMA_CTL_IOC_BLOCK_BIT | DMA_CTL_SMS_BIT | DMA_CTL_DMS_BIT;
+    // 源/目的 burst 长度 = 4 拍，与 Linux `dw-axi-dmac` 的写法一致
+    // (`FIELD_PREP(CH_CTL_L_DST_MSIZE, DWAXIDMAC_BURST_TRANS_LEN_4)` 同理)。
+    // 之前这两位一直是 0（= 1 拍/burst），意味着每个字节一次 AXI 事务、每个字节一次外设
+    // 握手——"16 帧边界"很可能就是从这里来的。
+    // Source/destination burst length = 4 beats, matching Linux `dw-axi-dmac`.  These two fields
+    // used to be zero (1 beat per burst), i.e. one AXI transaction and one peripheral handshake per
+    // byte -- which is very likely where the "16-frame boundary" came from.
+    control |= (uint64_t)DMA_CTL_MSIZE_4_BEATS << DMA_CTL_SRC_MSIZE_SHIFT;
+    control |= (uint64_t)DMA_CTL_MSIZE_4_BEATS << DMA_CTL_DST_MSIZE_SHIFT;
     control |= (uint64_t)width << DMA_CTL_SRC_WIDTH_SHIFT;
     control |= (uint64_t)width << DMA_CTL_DST_WIDTH_SHIFT;
     if (direction == LL_DMA_MEMORY_TO_PERIPHERAL)

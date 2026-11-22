@@ -67,11 +67,17 @@
                              : "a0", "memory");                                  \
     } while (0)
 
-void sg200x_ll_csr_dcache_invalidate_range(uintptr_t addr, size_t size)
-{
-    DCACHE_OP_RANGE(DCACHE_IPA_A0, addr, size);
-}
-
+/* CMO instructions (dcache.cpa/cipa/ipa) are machine-mode-only on this core: in
+ * S-mode they raise an illegal-instruction trap, which parks the core in the
+ * M-mode fault handler.  The S-mode bring-up therefore maps the cross-core
+ * pages uncached instead (Core/sg200x_smode.cpp) and every maintenance call
+ * from S-mode is a no-op -- including the invalidate, which was the one path
+ * left unguarded and would fault on the first timer read from S-mode.
+ *
+ * 这些 CMO 指令在本核是 M-mode 专用：S-mode 执行即非法指令陷阱。S-mode 启动把跨核
+ * 页映射成非缓存（Core/sg200x_smode.cpp），因此从 S-mode 发起的维护动作一律空转；
+ * invalidate 之前是漏网的那一条，S-mode 第一次读定时器就会踩上。
+ */
 void sg200x_ll_csr_dcache_clean_range(uintptr_t addr, size_t size)
 {
     DCACHE_OP_RANGE(DCACHE_CPA_A0, addr, size);
@@ -80,6 +86,11 @@ void sg200x_ll_csr_dcache_clean_range(uintptr_t addr, size_t size)
 void sg200x_ll_csr_dcache_clean_invalidate_range(uintptr_t addr, size_t size)
 {
     DCACHE_OP_RANGE(DCACHE_CIPA_A0, addr, size);
+}
+
+void sg200x_ll_csr_dcache_invalidate_range(uintptr_t addr, size_t size)
+{
+    DCACHE_OP_RANGE(DCACHE_IPA_A0, addr, size);
 }
 
 void sg200x_ll_csr_delay_nops(uint32_t iterations)
