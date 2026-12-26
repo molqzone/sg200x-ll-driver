@@ -135,14 +135,11 @@ static inline uintptr_t sg200x_ll_tim_base(uint32_t channel)
  *  user-defined), bit2 int_mask (0 = unmasked). */
 static inline void sg200x_ll_tim_start_periodic(uint32_t channel, uint32_t load_count)
 {
-    /* S-mode runs with the low 1 GiB mapped uncached, so these stores reach the
-     * timer directly; no CMO is allowed here.  M-mode uses the generic helpers
-     * above, which clean the cacheable SYSMAP line. */
     const uintptr_t base = sg200x_ll_tim_base(channel);
     __asm__ __volatile__("fence iorw, iorw" ::: "memory");
-    *(volatile uint32_t*)(base + 0x08UL) = 0U;         /* CONTROL: stop first */
-    *(volatile uint32_t*)(base + 0x00UL) = load_count; /* LOAD_COUNT */
-    *(volatile uint32_t*)(base + 0x08UL) = 0x3U;       /* enable + user-defined */
+    *(volatile uint32_t*)(base + 0x08UL) = 0U;
+    *(volatile uint32_t*)(base + 0x00UL) = load_count;
+    *(volatile uint32_t*)(base + 0x08UL) = 0x3U;
     __asm__ __volatile__("fence iorw, iorw" ::: "memory");
     sg200x_ll_csr_fence_io();
 }
